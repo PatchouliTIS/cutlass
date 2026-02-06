@@ -755,6 +755,313 @@ public:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+////////////////////////////////////////////////////////////////////////////////
+
+/// GemmBlockwisePerTokenGroup - Device-level operator for per-token-group INT8 GEMM
+/// This version uses ScaleGranularityM = 1, matching Triton's per_token_group_quant_int8
+/// 
+/// Key differences from GemmBlockwise:
+/// - Scale_A shape: [M, K/128] instead of [M/128, K/128]
+/// - Each row has independent scale (per-token-group quantization)
+/// - Suitable for activation quantization where each token needs independent scale
+///
+/// Usage:
+///   GemmBlockwisePerTokenGroup<int8_t, RowMajor, int8_t, ColMajor, bfloat16_t, ...>
+///
+template <
+    /// Element type for A matrix operand (typically int8_t)
+    typename ElementA_,
+    /// Layout type for A matrix operand
+    typename LayoutA_,
+    /// Element type for B matrix operand (typically int8_t)
+    typename ElementB_,
+    /// Layout type for B matrix operand
+    typename LayoutB_,
+    /// Element type for C and D matrix operands
+    typename ElementC_,
+    /// Layout type for C and D matrix operands
+    typename LayoutC_,
+    /// Element type for internal accumulation (must be float for per-token-group)
+    typename ElementAccumulator_ = float,
+    /// Operator class tag
+    typename OperatorClass_ = arch::OpClassTensorOp,
+    /// Tag indicating architecture to tune for
+    typename ArchTag_ = arch::Sm80,
+    /// Threadblock-level tile size (concept: GemmShape)
+    typename ThreadblockShape_ = cutlass::gemm::GemmShape<64, 128, 128>,
+    /// Warp-level tile size (concept: GemmShape)
+    typename WarpShape_ = cutlass::gemm::GemmShape<32, 64, 128>,
+    /// Instruction-level tile size (concept: GemmShape)
+    typename InstructionShape_ = cutlass::gemm::GemmShape<16, 8, 32>,
+    /// Element Type for the scales
+    typename ElementScale_ = float,
+    /// Layout for the scales
+    typename LayoutScale_ = cutlass::layout::RowMajor,
+    /// Scale Block Size (for K dimension)
+    int ScaleBlockSize_ = 128,
+    /// Epilogue output operator
+    typename EpilogueOutputOp_ = epilogue::thread::LinearCombination<
+        ElementC_, 128 / cutlass::sizeof_bits<ElementC_>::value,
+        ElementAccumulator_, ElementAccumulator_>,
+    /// Threadblock-level swizzling operator
+    typename ThreadblockSwizzle_ = threadblock::GemmIdentityThreadblockSwizzle<8>,
+    /// Number of stages used in the pipelined mainloop
+    int Stages = 3,
+    /// Access granularity of A matrix in units of elements
+    int AlignmentA = 16,
+    /// Access granularity of B matrix in units of elements
+    int AlignmentB = 16,
+    /// If true, kernel supports split-K with serial reduction
+    bool SplitKSerial = false,
+    /// Operation performed by GEMM
+    typename Operator_ = arch::OpMultiplyAddSaturate,
+    /// Gather operand A by using an index array
+    bool GatherA = false,
+    /// Gather operand B by using an index array
+    bool GatherB = false,
+    /// Scatter result D by using an index array
+    bool ScatterD = false,
+    /// Permute result D
+    typename PermuteDLayout = layout::NoPermute>
+class GemmBlockwisePerTokenGroup {
+public:
+  using ElementA = ElementA_;
+  using LayoutA = LayoutA_;
+  using TensorRefA = TensorRef<ElementA const, LayoutA>;
+  using ElementB = ElementB_;
+  using LayoutB = LayoutB_;
+  using TensorRefB = TensorRef<ElementB const, LayoutB>;
+  using ElementC = ElementC_;
+  using LayoutC = LayoutC_;
+  using TensorRefC = TensorRef<ElementC const, LayoutC>;
+  using TensorRefD = TensorRef<ElementC, LayoutC>;
+  using ElementAccumulator = ElementAccumulator_;
+  using OperatorClass = OperatorClass_;
+  using ArchTag = ArchTag_;
+  using ThreadblockShape = ThreadblockShape_;
+  using WarpShape = WarpShape_;
+  using InstructionShape = InstructionShape_;
+  using EpilogueOutputOp = EpilogueOutputOp_;
+  using ThreadblockSwizzle = ThreadblockSwizzle_;
+  using Operator = Operator_;
+  using ElementScale = ElementScale_;
+  using LayoutScale = LayoutScale_;
+  static int const kStages = Stages;
+  static int const kAlignmentA = AlignmentA;
+  static int const kAlignmentB = AlignmentB;
+  static int const kAlignmentC = EpilogueOutputOp::kCount;
+  static bool const kSplitKSerial = SplitKSerial;
+  static int const kScaleBlockSize = ScaleBlockSize_;
+
+  static_assert(kScaleBlockSize == 128, "Scale block size must be 128.");
+  static_assert(ThreadblockShape::kK == kScaleBlockSize,
+                "GemmBlockwisePerTokenGroup requires ThreadblockShape::kK == ScaleBlockSize");
+  static_assert(platform::is_same<LayoutScale, layout::RowMajor>::value,
+                "Scales must be row major.");
+  static_assert(platform::is_same<ElementScale, float>::value,
+                "Scales must be float.");
+  static_assert(platform::is_same<ElementAccumulator, float>::value,
+                "Per-token-group scaling requires float accumulator.");
+
+  using TensorRefScale = cutlass::TensorRef<ElementScale, LayoutScale>;
+  static ComplexTransform const kTransformA = ComplexTransform::kNone;
+  static ComplexTransform const kTransformB = ComplexTransform::kNone;
+
+  /// Define the kernel using GemmBlockwisePerTokenGroup
+  using GemmKernel = typename kernel::GemmBlockwisePerTokenGroup<
+      ElementA, LayoutA, kAlignmentA, 
+      ElementB, LayoutB, kAlignmentB, 
+      ElementC,
+      ElementAccumulator,
+      ThreadblockShape, WarpShape, InstructionShape, 
+      EpilogueOutputOp, ThreadblockSwizzle,
+      kStages, kSplitKSerial, Operator, SharedMemoryClearOption::kNone, 
+      GatherA, GatherB, ScatterD, 
+      PermuteDLayout, layout::NoPermute, layout::NoPermute>::GemmKernel;
+
+  /// Argument structure
+  struct Arguments {
+    GemmCoord problem_size;
+    TensorRef<ElementA const, LayoutA> ref_A;
+    TensorRef<ElementB const, LayoutB> ref_B;
+    TensorRef<ElementC const, LayoutC> ref_C;
+    TensorRef<ElementC, LayoutC> ref_D;
+    typename EpilogueOutputOp::Params epilogue;
+    int split_k_slices;
+    int const *gather_A_indices;
+    int const *gather_B_indices;
+    int const *scatter_D_indices;
+    TensorRefScale scale_A;  // Shape: [M, K/128] for per-token-group
+    TensorRefScale scale_B;  // Shape: [N/128, K/128] for block-wise
+
+    CUTLASS_HOST_DEVICE
+    Arguments() : problem_size(0, 0, 0), split_k_slices(1) {}
+
+    CUTLASS_HOST_DEVICE
+    Arguments(GemmCoord problem_size_,
+              TensorRef<ElementA const, LayoutA> ref_A_,
+              TensorRef<ElementB const, LayoutB> ref_B_,
+              TensorRef<ElementC const, LayoutC> ref_C_,
+              TensorRef<ElementC, LayoutC> ref_D_,
+              TensorRefScale scale_A_,
+              TensorRefScale scale_B_,
+              typename EpilogueOutputOp::Params epilogue_ = typename EpilogueOutputOp::Params(),
+              int split_k_slices = 1, 
+              int const *gather_A_indices_ = nullptr,
+              int const *gather_B_indices_ = nullptr,
+              int const *scatter_D_indices_ = nullptr)
+        : problem_size(problem_size_), ref_A(ref_A_), ref_B(ref_B_),
+          ref_C(ref_C_), ref_D(ref_D_), scale_A(scale_A_),
+          scale_B(scale_B_), epilogue(epilogue_),
+          split_k_slices(split_k_slices), gather_A_indices(gather_A_indices_),
+          gather_B_indices(gather_B_indices_),
+          scatter_D_indices(scatter_D_indices_) {}
+  };
+
+private:
+  typename GemmKernel::Params params_;
+
+public:
+  GemmBlockwisePerTokenGroup() {}
+
+  static Status can_implement(Arguments const &args) {
+    if (args.problem_size.k() % ThreadblockShape::kK != 0) {
+      return Status::kErrorInvalidProblem;
+    }
+    
+    if (!kSplitKSerial && args.split_k_slices > 1) {
+      return Status::kErrorInvalidProblem;
+    }
+
+    // Validate scale tensor dimensions
+    // For per-token-group: scale_A is [M, kBlocks], so stride(0) = kBlocks
+    // For block-wise: scale_B is [nBlocks, kBlocks], so stride(0) = kBlocks
+    int const kBlocks = (args.problem_size.k() + ThreadblockShape::kK - 1) / ThreadblockShape::kK;
+
+    if (args.scale_A.stride(0) != kBlocks || args.scale_B.stride(0) != kBlocks) {
+      return Status::kErrorInvalidProblem;
+    }
+
+    Status status = GemmKernel::can_implement(
+        args.problem_size, args.ref_A.non_const_ref(),
+        args.ref_B.non_const_ref(), args.ref_C.non_const_ref(), args.ref_D);
+
+    return status;
+  }
+
+  static size_t get_workspace_size(Arguments const &args) {
+    size_t bytes = 0;
+    ThreadblockSwizzle threadblock_swizzle;
+    cutlass::gemm::GemmCoord tiled_shape = threadblock_swizzle.get_tiled_shape(
+        args.problem_size,
+        {ThreadblockShape::kM, ThreadblockShape::kN, ThreadblockShape::kK},
+        args.split_k_slices);
+
+    if (kSplitKSerial && args.split_k_slices > 1) {
+      bytes += sizeof(int) * size_t(tiled_shape.m()) * size_t(tiled_shape.n());
+    }
+    return bytes;
+  }
+
+  Status initialize(Arguments const &args, void *workspace = nullptr,
+                    cudaStream_t stream = nullptr) {
+    ThreadblockSwizzle threadblock_swizzle;
+    cutlass::gemm::GemmCoord grid_shape = threadblock_swizzle.get_tiled_shape(
+        args.problem_size,
+        {ThreadblockShape::kM, ThreadblockShape::kN, ThreadblockShape::kK},
+        args.split_k_slices);
+
+    if (kSplitKSerial) {
+      if (args.split_k_slices > 1) {
+        if (!workspace) {
+          return Status::kErrorWorkspaceNull;
+        }
+        size_t bytes = get_workspace_size(args);
+        cudaError_t result = cudaMemsetAsync(workspace, 0, bytes, stream);
+        if (result != cudaSuccess) {
+          return Status::kErrorInternal;
+        }
+      }
+    } else {
+      if (args.split_k_slices > 1) {
+        return Status::kErrorInvalidProblem;
+      }
+    }
+
+    params_ = typename GemmKernel::Params{args.problem_size,
+                                          grid_shape,
+                                          args.ref_A.non_const_ref(),
+                                          args.ref_B.non_const_ref(),
+                                          args.ref_C.non_const_ref(),
+                                          args.ref_D,
+                                          args.scale_A,
+                                          args.scale_B,
+                                          args.epilogue,
+                                          static_cast<int *>(workspace),
+                                          args.gather_A_indices,
+                                          args.gather_B_indices,
+                                          args.scatter_D_indices};
+
+    return Status::kSuccess;
+  }
+
+  Status update(Arguments const &args, void *workspace = nullptr) {
+    if (kSplitKSerial && args.split_k_slices > 1) {
+      if (!workspace) {
+        return Status::kErrorWorkspaceNull;
+      }
+    }
+
+    params_.ref_A.reset(args.ref_A.non_const_ref().data());
+    params_.ref_B.reset(args.ref_B.non_const_ref().data());
+    params_.ref_C.reset(args.ref_C.non_const_ref().data());
+    params_.ref_D.reset(args.ref_D.data());
+    params_.scale_A.reset(args.scale_A.data());
+    params_.scale_B.reset(args.scale_B.data());
+    params_.output_op = args.epilogue;
+    params_.semaphore = static_cast<int *>(workspace);
+
+    return Status::kSuccess;
+  }
+
+  Status run(cudaStream_t stream = nullptr) {
+    ThreadblockSwizzle threadblock_swizzle;
+    dim3 grid = threadblock_swizzle.get_grid_shape(params_.grid_tiled_shape);
+    dim3 block(GemmKernel::kThreadCount, 1, 1);
+
+    int smem_size = int(sizeof(typename GemmKernel::SharedStorage));
+
+    if (smem_size >= (48 << 10)) {
+      cudaError_t result = cudaFuncSetAttribute(
+          Kernel<GemmKernel>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          smem_size);
+      if (result != cudaSuccess) {
+        return Status::kErrorInternal;
+      }
+    }
+
+    cutlass::arch::synclog_setup();
+    cutlass::Kernel<GemmKernel><<<grid, block, smem_size, stream>>>(params_);
+
+    cudaError_t result = cudaGetLastError();
+    return result == cudaSuccess ? Status::kSuccess : Status::kErrorInternal;
+  }
+
+  Status operator()(cudaStream_t stream = nullptr) { return run(stream); }
+
+  Status operator()(Arguments const &args, void *workspace = nullptr,
+                    cudaStream_t stream = nullptr) {
+    Status status = initialize(args, workspace, stream);
+    if (status == Status::kSuccess) {
+      status = run(stream);
+    }
+    return status;
+  }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace device
 } // namespace gemm
 } // namespace cutlass
