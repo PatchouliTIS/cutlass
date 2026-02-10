@@ -3,3 +3,8 @@ __pycache__/
 cutlass_library.egg-info/
 /build*
 .codebuddy/
+.claude/
+*.ncu-rep
+*.sass
+*.ptx
+*.csv

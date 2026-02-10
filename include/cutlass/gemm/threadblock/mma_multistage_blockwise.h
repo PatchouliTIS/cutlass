@@ -824,7 +824,6 @@ public:
       }  // End of warp_mma_k loop
 
       // Apply scale ONCE after all warp MMAs in this K-block
-      // OPTIMIZATION: Use explicit FMA instruction
       SafeInt32ToFloatConverter converter;
       FragmentC kblock_float = converter(kblock_int32_accum);
 

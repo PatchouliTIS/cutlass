@@ -62,6 +62,8 @@
 #include <cmath>
 #include <algorithm>
 #include <random>
+#include <fstream>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <cuda_profiler_api.h>
 
@@ -119,12 +121,82 @@ static int const AlignmentB = 16;
 //            3 stages -> ~100KB smem -> potentially 1-2 CTAs/SM
 static int const Stages = 3;
 
-// OPTIMIZED for per-token-group: 3 stages provides best latency hiding
-// without excessive register pressure
-static int const StagesPerTokenGroup = 3;
-
 // Block size for blockwise scaling (MUST be 128 as per GemmBlockwise constraint)
 static int const BlockSize = 128;
+
+// =============================================================================
+// Padding helpers (vLLM-style host-side padding for non-aligned dimensions)
+// =============================================================================
+
+/// Round up \p value to the nearest multiple of \p multiple.
+inline int pad_to_multiple(int value, int multiple) {
+  return ((value + multiple - 1) / multiple) * multiple;
+}
+
+/// Pad a RowMajor HostTensor from [rows_orig, cols_orig] to [rows_pad, cols_pad].
+/// Allocates a new tensor of the padded size, zero-fills, copies the original
+/// data into the top-left corner, then swaps with the input tensor.
+/// For ColumnMajor tensors set \p is_col_major = true: the physical layout is
+/// treated as [cols, rows] RowMajor (column-major storage), so rows_orig/pad
+/// correspond to the fast-moving (contiguous) dimension and cols_orig/pad to
+/// the slow-moving dimension.
+template <typename Element, typename Layout>
+void pad_tensor_2d(
+    cutlass::HostTensor<Element, Layout> &tensor,
+    int rows_orig, int cols_orig,
+    int rows_pad,  int cols_pad,
+    bool is_col_major)
+{
+  if (rows_orig == rows_pad && cols_orig == cols_pad) return;
+
+  if (is_col_major) {
+    // ColumnMajor [rows_orig, cols_orig]: physical memory is column-contiguous.
+    // Physical layout: cols_orig columns, each of rows_orig contiguous elements.
+    // Padded: cols_pad columns, each of rows_pad contiguous elements.
+    cutlass::HostTensor<Element, Layout> padded({rows_pad, cols_pad});
+    // Zero-fill
+    std::memset(padded.host_data(), 0, sizeof(Element) * rows_pad * cols_pad);
+    // Copy column by column
+    for (int c = 0; c < cols_orig; ++c) {
+      std::memcpy(
+          padded.host_data() + c * rows_pad,
+          tensor.host_data() + c * rows_orig,
+          sizeof(Element) * rows_orig);
+    }
+    tensor = std::move(padded);
+  } else {
+    // RowMajor [rows_orig, cols_orig]: each row is cols_orig contiguous elements.
+    cutlass::HostTensor<Element, Layout> padded({rows_pad, cols_pad});
+    std::memset(padded.host_data(), 0, sizeof(Element) * rows_pad * cols_pad);
+    for (int r = 0; r < rows_orig; ++r) {
+      std::memcpy(
+          padded.host_data() + r * cols_pad,
+          tensor.host_data() + r * cols_orig,
+          sizeof(Element) * cols_orig);
+    }
+    tensor = std::move(padded);
+  }
+}
+
+/// Copy the top-left [M_orig, N_orig] sub-matrix from a padded device-side
+/// RowMajor matrix D[M_pad, N_pad] into a host std::vector.
+/// Uses cudaMemcpy2D for efficient strided copy.
+static void crop_output_to_host(
+    std::vector<ElementOutput> &host_out,
+    ElementOutput const *d_padded,
+    int M_orig, int N_orig,
+    int N_pad)
+{
+  host_out.resize(M_orig * N_orig);
+  CUDA_CHECK(cudaMemcpy2D(
+      host_out.data(),                          // dst
+      sizeof(ElementOutput) * N_orig,           // dst pitch (bytes per row)
+      d_padded,                                 // src
+      sizeof(ElementOutput) * N_pad,            // src pitch (bytes per row)
+      sizeof(ElementOutput) * N_orig,           // width of data to copy (bytes)
+      M_orig,                                   // number of rows
+      cudaMemcpyDeviceToHost));
+}
 
 // =============================================================================
 // Unified accuracy metrics: Cosine Similarity, Relative L1, RMSE
@@ -203,6 +275,9 @@ struct Options {
   bool full_quantization_test = false;  // Test with full quantization flow
   bool per_token_group_test = false;    // Test per-token-group input + block-wise weight
   int input_group_size = 128;           // Group size along K for per-token-group quantization
+  bool load_bin = false;                // Load BF16 data from binary files
+  std::string weight_bin = "/deploy/cutlass/0256_128_2048/weight.bin";    // Path to weight binary file
+  std::string input_bin = "/deploy/cutlass/0256_128_2048/input_0004.bin"; // Path to input binary file
 
   void parse(int argc, char const **argv) {
     cutlass::CommandLine cmd(argc, argv);
@@ -218,6 +293,9 @@ struct Options {
     cmd.get_cmd_line_argument("full_quant", full_quantization_test);
     cmd.get_cmd_line_argument("per_token_group", per_token_group_test);
     cmd.get_cmd_line_argument("input_group_size", input_group_size);
+    cmd.get_cmd_line_argument("load_bin", load_bin);
+    cmd.get_cmd_line_argument("weight_bin", weight_bin);
+    cmd.get_cmd_line_argument("input_bin", input_bin);
   }
 
   std::ostream &print_usage(std::ostream &out) const {
@@ -229,7 +307,7 @@ struct Options {
         << "  --help                Display this help\n"
         << "  --m=<int>             M dimension (default 1024)\n"
         << "  --n=<int>             N dimension (default 1024)\n"
-        << "  --k=<int>             K dimension (default 1024, must be multiple of 128)\n"
+        << "  --k=<int>             K dimension (default 1024, auto-padded to multiple of 128)\n"
         << "  --alpha=<f32>         Alpha (default 1.0)\n"
         << "  --beta=<f32>          Beta (default 0.0)\n"
         << "  --verify=<bool>       Verify results (default true)\n"
@@ -245,7 +323,13 @@ struct Options {
         << "                        - true:  Input scale shape [M, K/group_size] (per-token-group)\n"
         << "                        Note: Weight always uses block-wise [N/128, K/128]\n"
         << "                        These two options can be combined freely.\n"
-        << "  --input_group_size=<int>  Group size along K for input quantization (default 128)\n";
+        << "  --input_group_size=<int>  Group size along K for input quantization (default 128)\n"
+        << "  --load_bin=<bool>     Load BF16 data from binary files (default false)\n"
+        << "                        When enabled, reads weight and input from .bin files,\n"
+        << "                        quantizes to INT8, runs block-wise GEMM, and verifies\n"
+        << "                        against BF16 GEMM reference. Overrides M/N/K settings.\n"
+        << "  --weight_bin=<str>    Path to weight BF16 binary file (default /deploy/weight.bin)\n"
+        << "  --input_bin=<str>     Path to input BF16 binary file (default /deploy/input_0004.bin)\n";
     return out;
   }
 
@@ -265,7 +349,8 @@ using EpilogueOutputOp = cutlass::epilogue::thread::LinearCombination<
     8,                    // Elements per access (vector width)
     ElementAccumulator,   // Accumulator type: float
     ElementAccumulator,   // Compute type: float
-    cutlass::epilogue::thread::ScaleType::Nothing  // Skip alpha/beta scaling
+    // cutlass::epilogue::thread::ScaleType::Nothing  // Skip alpha/beta scaling
+    cutlass::epilogue::thread::ScaleType::Default
 >;
 
 // =============================================================================
@@ -1005,6 +1090,50 @@ void quantize_bf16_to_int8_per_token_group(
 }
 
 // =============================================================================
+// Dump first/last N rows of a 2-D [M, N] float buffer to a text file
+// =============================================================================
+static void dump_output_rows_to_txt(
+    float const *data,
+    int M, int N,
+    std::string const &filepath,
+    int num_rows = 10)
+{
+  std::ofstream fout(filepath);
+  if (!fout.is_open()) {
+    std::cerr << "  WARNING: cannot open " << filepath << " for writing." << std::endl;
+    return;
+  }
+
+  int head = std::min(num_rows, M);
+  int tail = std::min(num_rows, M);
+  int tail_start = std::max(M - tail, head);  // avoid duplicates when M <= 2*num_rows
+
+  fout << "# shape: [" << M << ", " << N << "]" << std::endl;
+  fout << "# first " << head << " rows" << std::endl;
+  fout << std::fixed << std::setprecision(6);
+  for (int r = 0; r < head; ++r) {
+    fout << "row[" << r << "]:";
+    for (int c = 0; c < N; ++c) {
+      fout << " " << data[r * N + c];
+    }
+    fout << std::endl;
+  }
+
+  fout << std::endl;
+  fout << "# last " << tail << " rows" << std::endl;
+  for (int r = tail_start; r < M; ++r) {
+    fout << "row[" << r << "]:";
+    for (int c = 0; c < N; ++c) {
+      fout << " " << data[r * N + c];
+    }
+    fout << std::endl;
+  }
+
+  fout.close();
+  std::cout << "  Dumped first/last " << num_rows << " rows -> " << filepath << std::endl;
+}
+
+// =============================================================================
 // Block-wise quantization verification: BF16 -> INT8 -> GEMM vs BF16 GEMM
 // =============================================================================
 static bool verify_gemm_full_quantization(
@@ -1067,6 +1196,10 @@ static bool verify_gemm_full_quantization(
     ref_f32[i] = bf16_to_f32(tensor_D_ref.host_data()[i]);
     pred_f32[i] = bf16_to_f32(D_int8[i]);
   }
+
+  // Dump first/last 10 rows of both outputs to local txt files
+  dump_output_rows_to_txt(ref_f32.data(), M, N, "/deploy/cutlass_output_bf16_rows.txt", 10);
+  dump_output_rows_to_txt(pred_f32.data(), M, N, "/deploy/cutlass_output_int8_rows.txt", 10);
 
   auto metrics = compute_accuracy_metrics(ref_f32.data(), pred_f32.data(), M * N);
   print_accuracy_metrics(metrics, "Block-wise INT8 vs BF16 (Full Quantization)");
@@ -1383,6 +1516,208 @@ void fill_tensor_gaussian(
 }
 
 // =============================================================================
+// Load raw BF16 binary file into a HostTensor
+// The .bin file contains raw BFloat16 data (2 bytes per element) with no header.
+// =============================================================================
+template<typename Layout>
+static bool load_bf16_from_bin(
+    cutlass::HostTensor<ElementOutput, Layout> &tensor,
+    std::string const &filepath,
+    int rows,
+    int cols)
+{
+  size_t num_elements = static_cast<size_t>(rows) * cols;
+  size_t expected_bytes = num_elements * sizeof(ElementOutput);  // 2 bytes per BF16
+
+  std::ifstream file(filepath, std::ios::binary | std::ios::ate);
+  if (!file.is_open()) {
+    std::cerr << "ERROR: Cannot open file: " << filepath << std::endl;
+    return false;
+  }
+
+  size_t file_size = file.tellg();
+  file.seekg(0, std::ios::beg);
+
+  if (file_size != expected_bytes) {
+    std::cerr << "ERROR: File size mismatch for " << filepath << std::endl;
+    std::cerr << "  Expected: " << expected_bytes << " bytes ("
+              << rows << " x " << cols << " x 2)" << std::endl;
+    std::cerr << "  Actual:   " << file_size << " bytes" << std::endl;
+    return false;
+  }
+
+  tensor.resize({rows, cols});
+  file.read(reinterpret_cast<char*>(tensor.host_data()), expected_bytes);
+
+  if (!file.good()) {
+    std::cerr << "ERROR: Failed to read " << expected_bytes << " bytes from " << filepath << std::endl;
+    return false;
+  }
+
+  std::cout << "  Loaded: " << filepath << std::endl;
+  std::cout << "    Shape: [" << rows << ", " << cols << "]" << std::endl;
+  std::cout << "    Size:  " << file_size << " bytes (BFloat16)" << std::endl;
+
+  // Print sample values for sanity check
+  cutlass::NumericConverter<float, ElementOutput> bf16_to_f32;
+  std::cout << "    First 5 values: ";
+  for (int i = 0; i < std::min(5, (int)num_elements); ++i) {
+    std::cout << bf16_to_f32(tensor.host_data()[i]) << " ";
+  }
+  std::cout << std::endl;
+
+  return true;
+}
+
+// =============================================================================
+// Initialize tensors by loading BF16 data from binary files, then quantize
+// to INT8.
+//
+// Weight file: BF16 [N, K] RowMajor -> treated as B [K, N] ColumnMajor
+// Input file:  BF16 [M, K] RowMajor -> A [M, K] RowMajor
+//
+// Supports two quantization modes for input A:
+//   - block-wise:       ScaleA [mBlocks, kBlocks]    (per_token_group=false)
+//   - per-token-group:  ScaleA [M, num_input_groups]  (per_token_group=true)
+// Weight B always uses block-wise: ScaleB [nBlocks, kBlocks]
+// =============================================================================
+static bool initialize_tensors_from_bin(
+    int M, int N, int K,
+    std::string const &weight_bin_path,
+    std::string const &input_bin_path,
+    bool per_token_group,
+    int input_group_size,
+    cutlass::HostTensor<ElementA, LayoutA> &tensor_A,
+    cutlass::HostTensor<ElementB, LayoutB> &tensor_B,
+    cutlass::HostTensor<ElementOutput, LayoutC> &tensor_C,
+    cutlass::HostTensor<ElementOutput, LayoutC> &tensor_D,
+    cutlass::HostTensor<ElementScale, LayoutScale> &tensor_ScaleA,
+    cutlass::HostTensor<ElementScale, LayoutScale> &tensor_ScaleB,
+    cutlass::HostTensor<ElementOutput, LayoutA> &tensor_A_bf16,
+    cutlass::HostTensor<ElementOutput, LayoutB> &tensor_B_bf16)
+{
+  int mBlocks = ceil_div(M, BlockSize);
+  int nBlocks = ceil_div(N, BlockSize);
+  int kBlocks = ceil_div(K, BlockSize);
+  int num_input_groups = ceil_div(K, input_group_size);
+
+  std::cout << "\n=== Loading BF16 data from binary files ===" << std::endl;
+  std::cout << "  Quantization mode for A: " << (per_token_group ? "per-token-group" : "block-wise") << std::endl;
+  if (per_token_group) {
+    std::cout << "  Input group_size: " << input_group_size << std::endl;
+  }
+
+  // Step 1: Load input (A) from bin file
+  // Input is [M, K] RowMajor BF16
+  std::cout << "\nLoading input (A) [" << M << ", " << K << "] RowMajor..." << std::endl;
+  if (!load_bf16_from_bin(tensor_A_bf16, input_bin_path, M, K)) {
+    return false;
+  }
+
+  // Step 2: Load weight (B) from bin file
+  // Weight is stored as [N, K] RowMajor BF16, which is equivalent to
+  // [K, N] ColumnMajor -- exactly what CUTLASS LayoutB expects.
+  // Memory layout: [N, K] RowMajor element(n, k) at offset n*K + k
+  //              = [K, N] ColMajor element(k, n) at offset k + n*K  (SAME!)
+  std::cout << "\nLoading weight (B) [" << N << ", " << K << "] as ColMajor [" << K << ", " << N << "]..." << std::endl;
+
+  // Load weight as RowMajor [N, K] first, then interpret as ColMajor [K, N]
+  cutlass::HostTensor<ElementOutput, cutlass::layout::RowMajor> tensor_weight_raw;
+  if (!load_bf16_from_bin(tensor_weight_raw, weight_bin_path, N, K)) {
+    return false;
+  }
+
+  // Copy raw weight data into B_bf16 tensor (ColMajor [K, N])
+  // The memory layout is identical: [N, K] RowMajor == [K, N] ColMajor
+  tensor_B_bf16.resize({K, N});
+  std::memcpy(tensor_B_bf16.host_data(), tensor_weight_raw.host_data(),
+              sizeof(ElementOutput) * K * N);
+
+  // Step 3: Resize INT8 and scale tensors
+  tensor_A.resize({M, K});
+  tensor_B.resize({K, N});
+  tensor_C.resize({M, N});
+  tensor_D.resize({M, N});
+
+  // ScaleA shape depends on quantization mode
+  if (per_token_group) {
+    tensor_ScaleA.resize({M, num_input_groups});
+  } else {
+    tensor_ScaleA.resize({mBlocks, kBlocks});
+  }
+  // ScaleB is always block-wise
+  tensor_ScaleB.resize({nBlocks, kBlocks});
+
+  // Fill C and D with zeros
+  cutlass::reference::host::TensorFill(tensor_C.host_view(), ElementOutput(0));
+  cutlass::reference::host::TensorFill(tensor_D.host_view(), ElementOutput(0));
+
+  // Step 4: Quantize BF16 to INT8
+  if (per_token_group) {
+    // Quantize A with per-token-group
+    std::cout << "\n=== Quantizing A with per-token-group INT8 ===" << std::endl;
+    std::cout << "  group_size = " << input_group_size << std::endl;
+    std::cout << "  ScaleA shape: [" << M << ", " << num_input_groups << "]" << std::endl;
+
+    quantize_bf16_to_int8_per_token_group(
+        tensor_A, tensor_ScaleA, tensor_A_bf16,
+        M, K, input_group_size
+    );
+
+    std::cout << "\n  A: BF16 [" << M << ", " << K << "] -> INT8 + Scale [" << M << ", " << num_input_groups << "] (per-token-group)" << std::endl;
+  } else {
+    // Quantize A with block-wise
+    std::cout << "\n=== Quantizing A with block-wise INT8 ===" << std::endl;
+    std::cout << "  block_size = " << BlockSize << " x " << BlockSize << std::endl;
+
+    quantize_bf16_to_int8_blockwise(
+        tensor_A, tensor_ScaleA, tensor_A_bf16,
+        M, K, BlockSize, BlockSize, false  // RowMajor
+    );
+
+    std::cout << "\n  A: BF16 [" << M << ", " << K << "] -> INT8 + Scale [" << mBlocks << ", " << kBlocks << "] (block-wise)" << std::endl;
+  }
+
+  // Quantize B with block-wise (always block-wise for weight)
+  std::cout << "\n=== Quantizing B with block-wise INT8 ===" << std::endl;
+  std::cout << "  block_size = " << BlockSize << " x " << BlockSize << std::endl;
+
+  quantize_bf16_to_int8_blockwise(
+      tensor_B, tensor_ScaleB, tensor_B_bf16,
+      K, N, BlockSize, BlockSize, true  // ColMajor
+  );
+
+  std::cout << "  B: BF16 [" << K << ", " << N << "] (ColMajor) -> INT8 + Scale [" << nBlocks << ", " << kBlocks << "] (block-wise)" << std::endl;
+
+  // Print sample scale values
+  int scaleA_total = per_token_group ? (M * num_input_groups) : (mBlocks * kBlocks);
+  std::cout << "\nSample scale values (first 5):" << std::endl;
+  std::cout << "  ScaleA: ";
+  for (int i = 0; i < std::min(5, scaleA_total); ++i) {
+    std::cout << tensor_ScaleA.host_data()[i] << " ";
+  }
+  std::cout << std::endl;
+  std::cout << "  ScaleB: ";
+  for (int i = 0; i < std::min(5, nBlocks * kBlocks); ++i) {
+    std::cout << tensor_ScaleB.host_data()[i] << " ";
+  }
+  std::cout << std::endl;
+
+  // Sync all tensors to device
+  tensor_A.sync_device();
+  tensor_B.sync_device();
+  tensor_C.sync_device();
+  tensor_D.sync_device();
+  tensor_ScaleA.sync_device();
+  tensor_ScaleB.sync_device();
+  tensor_A_bf16.sync_device();
+  tensor_B_bf16.sync_device();
+
+  std::cout << "\nAll tensors synced to device." << std::endl;
+  return true;
+}
+
+// =============================================================================
 // Initialize tensors with BF16 data first, then quantize to INT8
 // Using block-wise quantization to match the current GemmBlockwise kernel
 // =============================================================================
@@ -1555,25 +1890,44 @@ int main(int argc, char const **args) {
     return 0;
   }
 
-  const int M = options.m;
-  const int N = options.n;
-  const int K = options.k;
+  // Original (user-specified) dimensions
+  const int M_orig = options.load_bin ? 65536 : options.m;
+  const int N_orig = options.load_bin ? 128 : options.n;
+  const int K_orig = options.load_bin ? 2048 : options.k;
 
-  // GemmBlockwise requires K to be a multiple of BlockSize (128)
-  if (K % BlockSize != 0) {
-    std::cerr << "Error: K dimension (" << K << ") must be a multiple of BlockSize (" << BlockSize << ")." << std::endl;
-    return -1;
-  }
+  // Padded dimensions: round up to quant block size (128) when not divisible
+  const int M = pad_to_multiple(M_orig, BlockSize);
+  const int N = pad_to_multiple(N_orig, BlockSize);
+  const int K = pad_to_multiple(K_orig, BlockSize);
+
+  const bool needs_padding = (M != M_orig || N != N_orig || K != K_orig);
 
   int mBlocks = cutlass::ceil_div(M, BlockSize);
   int nBlocks = cutlass::ceil_div(N, BlockSize);
   int kBlocks = cutlass::ceil_div(K, BlockSize);
 
-  std::cout << "Problem: M=" << M << ", N=" << N << ", K=" << K << std::endl;
+  std::cout << "Problem (original): M=" << M_orig << ", N=" << N_orig << ", K=" << K_orig << std::endl;
+  if (needs_padding) {
+    std::cout << "Problem (padded):   M=" << M << ", N=" << N << ", K=" << K << std::endl;
+    if (M != M_orig) std::cout << "  M padded: " << M_orig << " -> " << M << " (+" << (M - M_orig) << ")" << std::endl;
+    if (N != N_orig) std::cout << "  N padded: " << N_orig << " -> " << N << " (+" << (N - N_orig) << ")" << std::endl;
+    if (K != K_orig) std::cout << "  K padded: " << K_orig << " -> " << K << " (+" << (K - K_orig) << ")" << std::endl;
+  }
   std::cout << "Blocks: mBlocks=" << mBlocks << ", nBlocks=" << nBlocks
             << ", kBlocks=" << kBlocks << std::endl;
   
-  if (options.per_token_group_test) {
+  if (options.load_bin) {
+    std::cout << "\n*** Load Binary File Test Mode ***" << std::endl;
+    std::cout << "Loading BF16 data from binary files, quantizing to INT8, and verifying." << std::endl;
+    std::cout << "Weight: " << options.weight_bin << " [" << N_orig << ", " << K_orig << "]" << std::endl;
+    std::cout << "Input:  " << options.input_bin << " [" << M_orig << ", " << K_orig << "]" << std::endl;
+    std::cout << "GEMM:   M=" << M_orig << ", N=" << N_orig << ", K=" << K_orig << std::endl;
+    if (options.per_token_group_test) {
+      std::cout << "Input quantization: per-token-group (group_size=" << options.input_group_size << ")" << std::endl;
+    } else {
+      std::cout << "Input quantization: block-wise (" << BlockSize << "x" << BlockSize << ")" << std::endl;
+    }
+  } else if (options.per_token_group_test) {
     std::cout << "\n*** Per-Token-Group Test Mode ***" << std::endl;
     std::cout << "Testing per-token-group input + block-wise weight quantization." << std::endl;
     std::cout << "Input group_size: " << options.input_group_size << std::endl;
@@ -1595,45 +1949,131 @@ int main(int argc, char const **args) {
   cutlass::HostTensor<ElementOutput, LayoutB> tensor_B_bf16;
 
   // Determine scale_A stride based on per_token_group option
-  int scale_a_stride = kBlocks;  // Default for block-wise
+  // NOTE: Use K_orig for initialization; will be recomputed after padding
+  int scale_a_stride = cutlass::ceil_div(K_orig, BlockSize);  // Default for block-wise
   
   if (options.per_token_group_test) {
-    int num_input_groups = cutlass::ceil_div(K, options.input_group_size);
+    int num_input_groups = cutlass::ceil_div(K_orig, options.input_group_size);
     scale_a_stride = num_input_groups;
   }
   
   // full_quant controls DATA GENERATION method:
   //   - false: random INT8 + random scales (no quantization error)
   //   - true:  BF16 -> quantize -> INT8 (includes quantization error)
-  if (options.full_quantization_test) {
+  // load_bin: loads BF16 from .bin files, always uses full_quant block-wise flow
+  //
+  // NOTE: All initialize_tensors_* calls use ORIGINAL dimensions (M_orig, N_orig, K_orig).
+  //       Padding to padded dimensions is done as a separate step afterwards.
+  if (options.load_bin) {
+    bool ok = initialize_tensors_from_bin(
+        M_orig, N_orig, K_orig,
+        options.weight_bin, options.input_bin,
+        options.per_token_group_test, options.input_group_size,
+        tensor_A, tensor_B, tensor_C, tensor_D,
+        tensor_ScaleA, tensor_ScaleB, tensor_A_bf16, tensor_B_bf16
+    );
+    if (!ok) {
+      std::cerr << "Failed to load and initialize tensors from binary files." << std::endl;
+      return -1;
+    }
+  } else if (options.full_quantization_test) {
     if (options.per_token_group_test) {
-      // Full quantization + per-token-group input
       initialize_tensors_per_token_group(
-          M, N, K, options.input_group_size,
+          M_orig, N_orig, K_orig, options.input_group_size,
           tensor_A, tensor_B, tensor_C, tensor_D, 
           tensor_ScaleA, tensor_ScaleB, tensor_A_bf16, tensor_B_bf16
       );
     } else {
-      // Full quantization + block-wise input
       initialize_tensors_with_quantization(
-          M, N, K, tensor_A, tensor_B, tensor_C, tensor_D, 
+          M_orig, N_orig, K_orig, tensor_A, tensor_B, tensor_C, tensor_D, 
           tensor_ScaleA, tensor_ScaleB, tensor_A_bf16, tensor_B_bf16
       );
     }
   } else {
     if (options.per_token_group_test) {
-      // Random data + per-token-group scale shape (no actual quantization)
       initialize_tensors_random_per_token_group(
-          M, N, K, options.input_group_size,
+          M_orig, N_orig, K_orig, options.input_group_size,
           tensor_A, tensor_B, tensor_C, tensor_D, tensor_ScaleA, tensor_ScaleB
       );
     } else {
-      // Original flow: random INT8 + random block-wise scales
-      initialize_tensors(M, N, K, tensor_A, tensor_B, tensor_C, tensor_D, tensor_ScaleA, tensor_ScaleB);
+      initialize_tensors(M_orig, N_orig, K_orig, tensor_A, tensor_B, tensor_C, tensor_D, tensor_ScaleA, tensor_ScaleB);
     }
   }
 
-  // Get device pointers
+  // =========================================================================
+  // Padding step (vLLM-style): pad tensors from original to padded dimensions
+  // =========================================================================
+  if (needs_padding) {
+    std::cout << "\n=== Applying Padding (block_size=" << BlockSize << ") ===" << std::endl;
+
+    int mBlocks_orig = cutlass::ceil_div(M_orig, BlockSize);
+    int nBlocks_orig = cutlass::ceil_div(N_orig, BlockSize);
+    int kBlocks_orig = cutlass::ceil_div(K_orig, BlockSize);
+
+    // Pad A [M_orig, K_orig] RowMajor -> [M, K] RowMajor
+    pad_tensor_2d(tensor_A, M_orig, K_orig, M, K, false);
+    std::cout << "  A: [" << M_orig << ", " << K_orig << "] -> [" << M << ", " << K << "]" << std::endl;
+
+    // Pad B [K_orig, N_orig] ColMajor -> [K, N] ColMajor
+    pad_tensor_2d(tensor_B, K_orig, N_orig, K, N, true);
+    std::cout << "  B: [" << K_orig << ", " << N_orig << "] -> [" << K << ", " << N << "] (ColMajor)" << std::endl;
+
+    // Pad C [M_orig, N_orig] RowMajor -> [M, N] RowMajor
+    pad_tensor_2d(tensor_C, M_orig, N_orig, M, N, false);
+
+    // Pad D [M_orig, N_orig] RowMajor -> [M, N] RowMajor
+    pad_tensor_2d(tensor_D, M_orig, N_orig, M, N, false);
+
+    // Pad ScaleA
+    if (options.per_token_group_test) {
+      // Per-token-group ScaleA: [M_orig, num_groups_orig] -> [M, num_groups_pad]
+      int num_groups_orig = cutlass::ceil_div(K_orig, options.input_group_size);
+      int num_groups_pad  = cutlass::ceil_div(K, options.input_group_size);
+      pad_tensor_2d(tensor_ScaleA, M_orig, num_groups_orig, M, num_groups_pad, false);
+      std::cout << "  ScaleA (per-token-group): [" << M_orig << ", " << num_groups_orig
+                << "] -> [" << M << ", " << num_groups_pad << "]" << std::endl;
+    } else {
+      // Block-wise ScaleA: [mBlocks_orig, kBlocks_orig] -> [mBlocks, kBlocks]
+      pad_tensor_2d(tensor_ScaleA, mBlocks_orig, kBlocks_orig, mBlocks, kBlocks, false);
+      std::cout << "  ScaleA (block-wise): [" << mBlocks_orig << ", " << kBlocks_orig
+                << "] -> [" << mBlocks << ", " << kBlocks << "]" << std::endl;
+    }
+
+    // Pad ScaleB: [nBlocks_orig, kBlocks_orig] -> [nBlocks, kBlocks]
+    pad_tensor_2d(tensor_ScaleB, nBlocks_orig, kBlocks_orig, nBlocks, kBlocks, false);
+    std::cout << "  ScaleB: [" << nBlocks_orig << ", " << kBlocks_orig
+              << "] -> [" << nBlocks << ", " << kBlocks << "]" << std::endl;
+
+    // Pad BF16 tensors if they were initialized (full_quant or load_bin modes)
+    if (options.full_quantization_test || options.load_bin) {
+      pad_tensor_2d(tensor_A_bf16, M_orig, K_orig, M, K, false);
+      pad_tensor_2d(tensor_B_bf16, K_orig, N_orig, K, N, true);
+      std::cout << "  A_bf16: [" << M_orig << ", " << K_orig << "] -> [" << M << ", " << K << "]" << std::endl;
+      std::cout << "  B_bf16: [" << K_orig << ", " << N_orig << "] -> [" << K << ", " << N << "] (ColMajor)" << std::endl;
+    }
+
+    // Sync padded tensors to device
+    tensor_A.sync_device();
+    tensor_B.sync_device();
+    tensor_C.sync_device();
+    tensor_D.sync_device();
+    tensor_ScaleA.sync_device();
+    tensor_ScaleB.sync_device();
+    if (options.full_quantization_test || options.load_bin) {
+      tensor_A_bf16.sync_device();
+      tensor_B_bf16.sync_device();
+    }
+
+    std::cout << "  All padded tensors synced to device." << std::endl;
+  }
+
+  // Recompute scale_a_stride with padded K
+  scale_a_stride = kBlocks;  // block-wise default
+  if (options.per_token_group_test) {
+    scale_a_stride = cutlass::ceil_div(K, options.input_group_size);
+  }
+
+  // Get device pointers (may have changed after padding reallocation)
   ElementA const *ptr_A = tensor_A.device_data();
   ElementB const *ptr_B = tensor_B.device_data();
   ElementOutput const *ptr_C = tensor_C.device_data();
@@ -1762,12 +2202,62 @@ int main(int argc, char const **args) {
   CUDA_CHECK(cudaDeviceSynchronize());
 
   // ---------------------------------------------------------------------------
+  // Output cropping: extract [M_orig, N_orig] from padded [M, N] output
+  // ---------------------------------------------------------------------------
+  // In a real deployment (like vLLM), this is where you would crop the output
+  // back to the original dimensions. The GEMM output D is [M, N] (padded),
+  // but the valid result is only in the top-left [M_orig, N_orig] region.
+  //
+  // For this example, we demonstrate cropping by extracting to a host buffer.
+  // In production, you would either:
+  //   (a) Use cudaMemcpy2D to crop on device, or
+  //   (b) Simply pass the padded output with stride=N to downstream ops
+  //       that only read [M_orig, N_orig] elements.
+  std::vector<ElementOutput> output_cropped;
+  if (needs_padding) {
+    std::cout << "\nCropping INT8 GEMM output: [" << M << ", " << N
+              << "] -> [" << M_orig << ", " << N_orig << "]" << std::endl;
+    crop_output_to_host(output_cropped, ptr_D, M_orig, N_orig, N);
+  }
+
+  // ---------------------------------------------------------------------------
   // Verification
   // ---------------------------------------------------------------------------
   // full_quant controls whether we have BF16 reference data for comparison
   // per_token_group controls which verification function to use (scale shape differs)
   if (options.verify) {
-    if (options.full_quantization_test) {
+    if (options.load_bin) {
+      // Load bin mode: compare INT8 GEMM vs original BF16 GEMM
+      if (options.per_token_group_test) {
+        std::cout << "\nVerifying Per-Token-Group INT8 GEMM against original BF16 GEMM..." << std::endl;
+        std::cout << "(load_bin=true, per_token_group=true, group_size=" << options.input_group_size << ")" << std::endl;
+
+        bool passed = verify_gemm_per_token_group(
+            M, N, K,
+            tensor_A_bf16, tensor_B_bf16,
+            ptr_C, ptr_D,
+            options.alpha, options.beta
+        );
+
+        if (!passed) {
+          std::cerr << "Load-bin per-token-group verification FAILED!" << std::endl;
+        }
+      } else {
+        std::cout << "\nVerifying Block-wise INT8 GEMM against original BF16 GEMM..." << std::endl;
+        std::cout << "(load_bin=true, block-wise full quantization from .bin files)" << std::endl;
+
+        bool passed = verify_gemm_full_quantization(
+            M, N, K,
+            tensor_A_bf16, tensor_B_bf16,
+            ptr_C, ptr_D,
+            options.alpha, options.beta
+        );
+
+        if (!passed) {
+          std::cerr << "Load-bin block-wise verification FAILED!" << std::endl;
+        }
+      }
+    } else if (options.full_quantization_test) {
       // Full quantization mode: compare INT8 GEMM vs original BF16 GEMM
       if (options.per_token_group_test) {
         std::cout << "\nVerifying Per-Token-Group INT8 GEMM against original BF16 GEMM..." << std::endl;
@@ -1838,7 +2328,7 @@ int main(int argc, char const **args) {
   // Performance measurement
   // ---------------------------------------------------------------------------
   double int8_avg_time_ms = 0.0;
-  double int8_gflops = 0.0;
+  double int8_tflops = 0.0;
 
   if (options.iterations > 0) {
     std::cout << "\nRunning INT8 Blockwise GEMM performance test..." << std::endl;
@@ -1879,7 +2369,7 @@ int main(int argc, char const **args) {
       timer.stop();
       float elapsed_ms = timer.elapsed_millis();
       int8_avg_time_ms = double(elapsed_ms) / double(options.iterations);
-      int8_gflops = options.gflops(int8_avg_time_ms / 1000.0);
+      int8_tflops = (2.0 * M * N * K) / ((int8_avg_time_ms / 1000.0) * 1e12);
       
     } else {
       // Performance test for block-wise mode
@@ -1917,12 +2407,12 @@ int main(int argc, char const **args) {
       timer.stop();
       float elapsed_ms = timer.elapsed_millis();
       int8_avg_time_ms = double(elapsed_ms) / double(options.iterations);
-      int8_gflops = options.gflops(int8_avg_time_ms / 1000.0);
+      int8_tflops = (2.0 * M * N * K) / ((int8_avg_time_ms / 1000.0) * 1e12);
     }
 
     std::cout << "INT8 Blockwise GEMM:" << std::endl;
     std::cout << "  Average time: " << int8_avg_time_ms << " ms" << std::endl;
-    std::cout << "  Performance: " << int8_gflops << " GFLOPS" << std::endl;
+    std::cout << "  Performance: " << int8_tflops << " TFLOPS" << std::endl;
   }
 
   // =========================================================================
@@ -1941,7 +2431,7 @@ int main(int argc, char const **args) {
   ElementOutput const *ptr_A_bf16_for_perf;
   ElementOutput const *ptr_B_bf16_for_perf;
 
-  if (options.full_quantization_test) {
+  if (options.full_quantization_test || options.load_bin) {
     // Use original BF16 tensors directly
     ptr_A_bf16_for_perf = tensor_A_bf16.device_data();
     ptr_B_bf16_for_perf = tensor_B_bf16.device_data();
@@ -2019,7 +2509,7 @@ int main(int argc, char const **args) {
 
   // Performance measurement
   double bf16_avg_time_ms = 0.0;
-  double bf16_gflops = 0.0;
+  double bf16_tflops = 0.0;
 
   if (options.iterations > 0) {
     std::cout << "\nRunning BF16 GEMM performance test..." << std::endl;
@@ -2042,11 +2532,11 @@ int main(int argc, char const **args) {
 
     float elapsed_ms = timer.elapsed_millis();
     bf16_avg_time_ms = double(elapsed_ms) / double(options.iterations);
-    bf16_gflops = options.gflops(bf16_avg_time_ms / 1000.0);
+    bf16_tflops = (2.0 * M * N * K) / ((bf16_avg_time_ms / 1000.0) * 1e12);
 
     std::cout << "BF16 Tensor Core GEMM:" << std::endl;
     std::cout << "  Average time: " << bf16_avg_time_ms << " ms" << std::endl;
-    std::cout << "  Performance: " << bf16_gflops << " GFLOPS" << std::endl;
+    std::cout << "  Performance: " << bf16_tflops << " TFLOPS" << std::endl;
   }
 
   // =========================================================================
@@ -2056,16 +2546,19 @@ int main(int argc, char const **args) {
     std::cout << "\n========================================" << std::endl;
     std::cout << "Performance Comparison Summary" << std::endl;
     std::cout << "========================================" << std::endl;
-    std::cout << "Problem size: M=" << M << ", N=" << N << ", K=" << K << std::endl;
+    std::cout << "Problem size (original): M=" << M_orig << ", N=" << N_orig << ", K=" << K_orig << std::endl;
+    if (needs_padding) {
+      std::cout << "Problem size (padded):   M=" << M << ", N=" << N << ", K=" << K << std::endl;
+    }
     std::cout << std::endl;
-    std::cout << "| Kernel Type          | Time (ms) | GFLOPS    | Speedup |" << std::endl;
+    std::cout << "| Kernel Type          | Time (ms) | TFLOPS    | Speedup |" << std::endl;
     std::cout << "|----------------------|-----------|-----------|---------|" << std::endl;
     std::cout << "| BF16 GEMM (baseline) | " << std::fixed << std::setprecision(4) << std::setw(9) << bf16_avg_time_ms 
-              << " | " << std::setw(9) << bf16_gflops << " |   1.00x |" << std::endl;
+              << " | " << std::setw(9) << bf16_tflops << " |   1.00x |" << std::endl;
     
     double speedup = bf16_avg_time_ms / int8_avg_time_ms;
     std::cout << "| INT8 Blockwise GEMM  | " << std::setw(9) << int8_avg_time_ms 
-              << " | " << std::setw(9) << int8_gflops << " | " << std::setw(6) << std::setprecision(2) << speedup << "x |" << std::endl;
+              << " | " << std::setw(9) << int8_tflops << " | " << std::setw(6) << std::setprecision(2) << speedup << "x |" << std::endl;
     std::cout << std::endl;
     
     if (speedup > 1.0) {
