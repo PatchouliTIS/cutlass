@@ -276,8 +276,9 @@ struct Options {
   bool per_token_group_test = false;    // Test per-token-group input + block-wise weight
   int input_group_size = 128;           // Group size along K for per-token-group quantization
   bool load_bin = false;                // Load BF16 data from binary files
-  std::string weight_bin = "/deploy/cutlass/0256_128_2048/weight.bin";    // Path to weight binary file
-  std::string input_bin = "/deploy/cutlass/0256_128_2048/input_0004.bin"; // Path to input binary file
+  std::string weight_bin = "/deploy/cutlass/0255_2048_4096/weight.bin";  // Path to weight binary file
+  std::string input_bin = "/deploy/cutlass/0255_2048_4096/input_0004.bin"; // Path to input binary file
+  std::string bias_bin = "";             // Path to bias binary file (empty = no bias)
 
   void parse(int argc, char const **argv) {
     cutlass::CommandLine cmd(argc, argv);
@@ -296,6 +297,7 @@ struct Options {
     cmd.get_cmd_line_argument("load_bin", load_bin);
     cmd.get_cmd_line_argument("weight_bin", weight_bin);
     cmd.get_cmd_line_argument("input_bin", input_bin);
+    cmd.get_cmd_line_argument("bias_bin", bias_bin);
   }
 
   std::ostream &print_usage(std::ostream &out) const {
@@ -328,8 +330,9 @@ struct Options {
         << "                        When enabled, reads weight and input from .bin files,\n"
         << "                        quantizes to INT8, runs block-wise GEMM, and verifies\n"
         << "                        against BF16 GEMM reference. Overrides M/N/K settings.\n"
-        << "  --weight_bin=<str>    Path to weight BF16 binary file (default /deploy/weight.bin)\n"
-        << "  --input_bin=<str>     Path to input BF16 binary file (default /deploy/input_0004.bin)\n";
+        << "  --weight_bin=<str>    Path to weight BF16 binary file\n"
+        << "  --input_bin=<str>     Path to input BF16 binary file\n"
+        << "  --bias_bin=<str>      Path to bias BF16 binary file (empty = no bias)\n";
     return out;
   }
 
@@ -1570,11 +1573,63 @@ static bool load_bf16_from_bin(
 }
 
 // =============================================================================
+// Load 1-D BF16 bias vector from a binary file into a [1, N] RowMajor tensor.
+// When used as ref_C with leading-dimension stride 0, the epilogue broadcasts
+// the same row of bias to every output row: D = alpha * Acc + beta * bias[j].
+// =============================================================================
+static bool load_bias_from_bin(
+    cutlass::HostTensor<ElementOutput, LayoutC> &tensor_bias,
+    std::string const &filepath,
+    int N)
+{
+  size_t expected_bytes = static_cast<size_t>(N) * sizeof(ElementOutput);
+
+  std::ifstream file(filepath, std::ios::binary | std::ios::ate);
+  if (!file.is_open()) {
+    std::cerr << "ERROR: Cannot open bias file: " << filepath << std::endl;
+    return false;
+  }
+
+  size_t file_size = file.tellg();
+  file.seekg(0, std::ios::beg);
+
+  if (file_size != expected_bytes) {
+    std::cerr << "ERROR: Bias file size mismatch for " << filepath << std::endl;
+    std::cerr << "  Expected: " << expected_bytes << " bytes ("
+              << N << " x 2)" << std::endl;
+    std::cerr << "  Actual:   " << file_size << " bytes" << std::endl;
+    return false;
+  }
+
+  tensor_bias.resize({1, N});
+  file.read(reinterpret_cast<char*>(tensor_bias.host_data()), expected_bytes);
+
+  if (!file.good()) {
+    std::cerr << "ERROR: Failed to read bias from " << filepath << std::endl;
+    return false;
+  }
+
+  std::cout << "  Loaded bias: " << filepath << std::endl;
+  std::cout << "    Shape: [" << N << "]" << std::endl;
+  std::cout << "    Size:  " << file_size << " bytes (BFloat16)" << std::endl;
+
+  cutlass::NumericConverter<float, ElementOutput> bf16_to_f32;
+  std::cout << "    First 5 values: ";
+  for (int i = 0; i < std::min(5, N); ++i) {
+    std::cout << bf16_to_f32(tensor_bias.host_data()[i]) << " ";
+  }
+  std::cout << std::endl;
+
+  return true;
+}
+
+// =============================================================================
 // Initialize tensors by loading BF16 data from binary files, then quantize
 // to INT8.
 //
 // Weight file: BF16 [N, K] RowMajor -> treated as B [K, N] ColumnMajor
 // Input file:  BF16 [M, K] RowMajor -> A [M, K] RowMajor
+// Bias file:   BF16 [N] (optional, loaded when bias_bin_path is non-empty)
 //
 // Supports two quantization modes for input A:
 //   - block-wise:       ScaleA [mBlocks, kBlocks]    (per_token_group=false)
@@ -1585,6 +1640,7 @@ static bool initialize_tensors_from_bin(
     int M, int N, int K,
     std::string const &weight_bin_path,
     std::string const &input_bin_path,
+    std::string const &bias_bin_path,
     bool per_token_group,
     int input_group_size,
     cutlass::HostTensor<ElementA, LayoutA> &tensor_A,
@@ -1594,7 +1650,8 @@ static bool initialize_tensors_from_bin(
     cutlass::HostTensor<ElementScale, LayoutScale> &tensor_ScaleA,
     cutlass::HostTensor<ElementScale, LayoutScale> &tensor_ScaleB,
     cutlass::HostTensor<ElementOutput, LayoutA> &tensor_A_bf16,
-    cutlass::HostTensor<ElementOutput, LayoutB> &tensor_B_bf16)
+    cutlass::HostTensor<ElementOutput, LayoutB> &tensor_B_bf16,
+    cutlass::HostTensor<ElementOutput, LayoutC> &tensor_bias)
 {
   int mBlocks = ceil_div(M, BlockSize);
   int nBlocks = ceil_div(N, BlockSize);
@@ -1651,6 +1708,24 @@ static bool initialize_tensors_from_bin(
   // Fill C and D with zeros
   cutlass::reference::host::TensorFill(tensor_C.host_view(), ElementOutput(0));
   cutlass::reference::host::TensorFill(tensor_D.host_view(), ElementOutput(0));
+
+  // Step 3b: Load bias if provided
+  bool has_bias = !bias_bin_path.empty();
+  if (has_bias) {
+    std::cout << "\nLoading bias [" << N << "] from " << bias_bin_path << "..." << std::endl;
+    if (!load_bias_from_bin(tensor_bias, bias_bin_path, N)) {
+      return false;
+    }
+    // Broadcast bias [1, N] into tensor_C [M, N] so that epilogue computes
+    // D = alpha * Acc + beta * C, where each row of C is the bias vector.
+    for (int r = 0; r < M; ++r) {
+      std::memcpy(
+          tensor_C.host_data() + r * N,
+          tensor_bias.host_data(),
+          sizeof(ElementOutput) * N);
+    }
+    std::cout << "  Bias broadcast into tensor_C [" << M << ", " << N << "]" << std::endl;
+  }
 
   // Step 4: Quantize BF16 to INT8
   if (per_token_group) {
@@ -1891,9 +1966,12 @@ int main(int argc, char const **args) {
   }
 
   // Original (user-specified) dimensions
+  // nn.Linear(1152, 4304, bias=True): input [M,1152], weight [4304,1152], output [M,4304]
+  // GEMM: M=batch, N=out_features=4304, K=in_features=1152
   const int M_orig = options.load_bin ? 65536 : options.m;
-  const int N_orig = options.load_bin ? 128 : options.n;
-  const int K_orig = options.load_bin ? 2048 : options.k;
+  const int N_orig = options.load_bin ? 2048 : options.n;
+  const int K_orig = options.load_bin ? 4096 : options.k;
+  const bool has_bias = !options.bias_bin.empty();
 
   // Padded dimensions: round up to quant block size (128) when not divisible
   const int M = pad_to_multiple(M_orig, BlockSize);
@@ -1921,6 +1999,9 @@ int main(int argc, char const **args) {
     std::cout << "Loading BF16 data from binary files, quantizing to INT8, and verifying." << std::endl;
     std::cout << "Weight: " << options.weight_bin << " [" << N_orig << ", " << K_orig << "]" << std::endl;
     std::cout << "Input:  " << options.input_bin << " [" << M_orig << ", " << K_orig << "]" << std::endl;
+    if (has_bias) {
+      std::cout << "Bias:   " << options.bias_bin << " [" << N_orig << "]" << std::endl;
+    }
     std::cout << "GEMM:   M=" << M_orig << ", N=" << N_orig << ", K=" << K_orig << std::endl;
     if (options.per_token_group_test) {
       std::cout << "Input quantization: per-token-group (group_size=" << options.input_group_size << ")" << std::endl;
@@ -1948,6 +2029,9 @@ int main(int argc, char const **args) {
   cutlass::HostTensor<ElementOutput, LayoutA> tensor_A_bf16;
   cutlass::HostTensor<ElementOutput, LayoutB> tensor_B_bf16;
 
+  // Bias tensor [1, N] for broadcasting via epilogue
+  cutlass::HostTensor<ElementOutput, LayoutC> tensor_bias;
+
   // Determine scale_A stride based on per_token_group option
   // NOTE: Use K_orig for initialization; will be recomputed after padding
   int scale_a_stride = cutlass::ceil_div(K_orig, BlockSize);  // Default for block-wise
@@ -1967,11 +2051,17 @@ int main(int argc, char const **args) {
   if (options.load_bin) {
     bool ok = initialize_tensors_from_bin(
         M_orig, N_orig, K_orig,
-        options.weight_bin, options.input_bin,
+        options.weight_bin, options.input_bin, options.bias_bin,
         options.per_token_group_test, options.input_group_size,
         tensor_A, tensor_B, tensor_C, tensor_D,
-        tensor_ScaleA, tensor_ScaleB, tensor_A_bf16, tensor_B_bf16
+        tensor_ScaleA, tensor_ScaleB, tensor_A_bf16, tensor_B_bf16,
+        tensor_bias
     );
+    // When bias is present, set beta=1.0 so epilogue computes D = alpha*Acc + 1.0*C
+    if (has_bias && options.beta == 0.0f) {
+      options.beta = 1.0f;
+      std::cout << "  Bias detected: setting beta=1.0 for epilogue" << std::endl;
+    }
     if (!ok) {
       std::cerr << "Failed to load and initialize tensors from binary files." << std::endl;
       return -1;
