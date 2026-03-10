@@ -160,7 +160,7 @@ public:
     static bool const kStagedAccumulation = arch::detail::UseStagedAccumulation<Operator>::value;
   };
 
- private:
+ public:
 
 
   // Structure encapsulating pipeline state live from one iteration to the next
@@ -184,7 +184,7 @@ public:
   };
 
 
- private:
+ public:
 
   //
   // Data members
@@ -204,6 +204,8 @@ public:
 
   /// Shared memory read stage index
   int smem_read_stage_idx_;
+
+
 
 
 public:

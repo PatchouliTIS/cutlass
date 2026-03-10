@@ -195,7 +195,7 @@ class MmaBase {
     }
   };
 
- protected:
+ public:
 
   //
   // Data members
@@ -207,7 +207,7 @@ class MmaBase {
   /// Iterator to load a warp-scoped tile of B operand from shared memory
   typename Operator::IteratorB warp_tile_iterator_B_;
 
-public:
+
 
   /// Construct from tensor references
   CUTLASS_DEVICE
