@@ -195,7 +195,7 @@ class MmaBase {
     }
   };
 
- public:
+ protected:
 
   //
   // Data members

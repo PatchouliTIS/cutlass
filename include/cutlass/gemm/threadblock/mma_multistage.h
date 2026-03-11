@@ -160,7 +160,7 @@ public:
     static bool const kStagedAccumulation = arch::detail::UseStagedAccumulation<Operator>::value;
   };
 
- public:
+ private:
 
 
   // Structure encapsulating pipeline state live from one iteration to the next
@@ -184,7 +184,7 @@ public:
   };
 
 
- public:
+ private:
 
   //
   // Data members
